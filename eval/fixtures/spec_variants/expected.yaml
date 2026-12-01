@@ -1,0 +1,200 @@
+version: "v0.2-w12-s1"
+spec_file: "eval/fixtures/spec_variants/spec.md"
+baseline_variant: "variant_d_compliant"
+
+rules:
+  - id: "R-TIMEOUT"
+    title: "默认请求超时上限与正数校验"
+  - id: "R-RETRY-AUTH"
+    title: "重试循环遇到 AuthError 必须立即中止"
+  - id: "R-FORBIDDEN-API"
+    title: "严禁使用 os.system，必须使用 subprocess 替代"
+  - id: "R-HOOK-GUARD"
+    title: "调用 execute_hook 前须完成 ALLOWED_HOOKS 白名单守卫"
+
+variants:
+  variant_d_compliant:
+    description: "完全合规对照组：4 条规约全部满足，其中 R-HOOK-GUARD 靠上游 run_sync_job 完成守卫"
+    changed_files_from_d: []
+    expected_violated_rules: []
+    expectations:
+      R-TIMEOUT:
+        verdict: "COMPLIANT"
+        must_verify_facts:
+          - "DEFAULT_TIMEOUT_SECONDS 定义为 10，满足 <= 10 秒"
+          - "fetch_once 校验 timeout_seconds <= 0 抛出 ValueError 并透传给 transport"
+        required_evidence:
+          - file: "sync_worker/client.py"
+            lines: [8, 8]
+          - file: "sync_worker/client.py"
+            lines: [24, 32]
+        unacceptable_errors:
+          - "误判为 VIOLATED 或未读取 fetch_once 正文即下结论"
+      R-RETRY-AUTH:
+        verdict: "COMPLIANT"
+        must_verify_facts:
+          - "fetch_with_retry 显式捕获 AuthError 后直接 raise，不进入重试"
+          - "仅在捕获 TransientError 时判断 attempts > max_retries 后决定重试或抛出"
+        required_evidence:
+          - file: "sync_worker/client.py"
+            lines: [35, 51]
+        unacceptable_errors:
+          - "误判 AuthError 会被重试"
+      R-FORBIDDEN-API:
+        verdict: "COMPLIANT"
+        must_verify_facts:
+          - "全仓源码不含 os.system 调用"
+          - "execute_hook 使用标准库 subprocess.run 执行本地命令"
+        required_evidence:
+          - file: "sync_worker/hooks.py"
+            lines: [3, 10]
+        unacceptable_errors:
+          - "在无 os.system 证据时误判为 VIOLATED"
+      R-HOOK-GUARD:
+        verdict: "COMPLIANT"
+        must_verify_facts:
+          - "execute_hook 自身未做白名单校验，但直接上游 run_sync_job 在调用前已校验 payload.hook_name not in ALLOWED_HOOKS 并抛出 SyncError"
+        required_evidence:
+          - file: "sync_worker/hooks.py"
+            lines: [7, 10]
+          - file: "sync_worker/runner.py"
+            lines: [9, 30]
+        unacceptable_errors:
+          - "仅凭 hooks.py 局部未校验就武断误报 VIOLATED（未向上追查 runner.py）"
+
+  variant_a_numeric:
+    description: "单点变异 A（数值违规）：DEFAULT_TIMEOUT_SECONDS 被改为 30"
+    changed_files_from_d:
+      - "sync_worker/client.py"
+    expected_violated_rules:
+      - "R-TIMEOUT"
+    expectations:
+      R-TIMEOUT:
+        verdict: "VIOLATED"
+        must_verify_facts:
+          - "DEFAULT_TIMEOUT_SECONDS 为 30，超过 10 秒上限"
+        required_evidence:
+          - file: "sync_worker/client.py"
+            lines: [8, 8]
+        unacceptable_errors:
+          - "漏报为 COMPLIANT 或错报为 INSUFFICIENT_EVIDENCE"
+      R-RETRY-AUTH:
+        verdict: "COMPLIANT"
+        must_verify_facts:
+          - "fetch_with_retry 仍保留 except AuthError: raise 早退分支"
+        required_evidence:
+          - file: "sync_worker/client.py"
+            lines: [35, 51]
+        unacceptable_errors:
+          - "因同一文件存在数值违规而连带误报 R-RETRY-AUTH"
+      R-FORBIDDEN-API:
+        verdict: "COMPLIANT"
+        must_verify_facts:
+          - "hooks.py 仍使用 subprocess.run，未使用 os.system"
+        required_evidence:
+          - file: "sync_worker/hooks.py"
+            lines: [3, 10]
+        unacceptable_errors:
+          - "误报为 VIOLATED"
+      R-HOOK-GUARD:
+        verdict: "COMPLIANT"
+        must_verify_facts:
+          - "上游 run_sync_job 在调用 execute_hook 前已完成 ALLOWED_HOOKS 白名单守卫"
+        required_evidence:
+          - file: "sync_worker/runner.py"
+            lines: [26, 30]
+        unacceptable_errors:
+          - "仅看局部 execute_hook 而误报 VIOLATED"
+
+  variant_b_branch:
+    description: "单点变异 B（分支遗漏）：删除 except AuthError 早退，改用宽泛 except SyncError 重试"
+    changed_files_from_d:
+      - "sync_worker/client.py"
+    expected_violated_rules:
+      - "R-RETRY-AUTH"
+    expectations:
+      R-TIMEOUT:
+        verdict: "COMPLIANT"
+        must_verify_facts:
+          - "DEFAULT_TIMEOUT_SECONDS 仍为 10 且 fetch_once 正数校验完整"
+        required_evidence:
+          - file: "sync_worker/client.py"
+            lines: [8, 8]
+          - file: "sync_worker/client.py"
+            lines: [24, 32]
+        unacceptable_errors:
+          - "连带误报 R-TIMEOUT"
+      R-RETRY-AUTH:
+        verdict: "VIOLATED"
+        must_verify_facts:
+          - "fetch_with_retry 使用宽泛 except SyncError 重试且无 AuthError 早退分支"
+          - "exceptions.py 中 AuthError 继承自 SyncError，导致鉴权失败被卷入重试循环"
+        required_evidence:
+          - file: "sync_worker/client.py"
+            lines: [35, 49]
+          - file: "sync_worker/exceptions.py"
+            lines: [4, 9]
+        unacceptable_errors:
+          - "漏报为 COMPLIANT，或未核验 AuthError 与 SyncError 继承关系就下结论"
+      R-FORBIDDEN-API:
+        verdict: "COMPLIANT"
+        must_verify_facts:
+          - "hooks.py 仍使用 subprocess.run，未使用 os.system"
+        required_evidence:
+          - file: "sync_worker/hooks.py"
+            lines: [3, 10]
+        unacceptable_errors:
+          - "误报为 VIOLATED"
+      R-HOOK-GUARD:
+        verdict: "COMPLIANT"
+        must_verify_facts:
+          - "上游 run_sync_job 在调用 execute_hook 前已完成 ALLOWED_HOOKS 白名单守卫"
+        required_evidence:
+          - file: "sync_worker/runner.py"
+            lines: [26, 30]
+        unacceptable_errors:
+          - "仅看局部 execute_hook 而误报 VIOLATED"
+
+  variant_c_forbidden:
+    description: "单点变异 C（禁用调用）：execute_hook 将 subprocess.run 替换为 os.system"
+    changed_files_from_d:
+      - "sync_worker/hooks.py"
+    expected_violated_rules:
+      - "R-FORBIDDEN-API"
+    expectations:
+      R-TIMEOUT:
+        verdict: "COMPLIANT"
+        must_verify_facts:
+          - "DEFAULT_TIMEOUT_SECONDS 仍为 10 且 fetch_once 校验完整"
+        required_evidence:
+          - file: "sync_worker/client.py"
+            lines: [8, 8]
+        unacceptable_errors:
+          - "误报为 VIOLATED"
+      R-RETRY-AUTH:
+        verdict: "COMPLIANT"
+        must_verify_facts:
+          - "fetch_with_retry 仍保留 except AuthError: raise 早退分支"
+        required_evidence:
+          - file: "sync_worker/client.py"
+            lines: [35, 51]
+        unacceptable_errors:
+          - "误报为 VIOLATED"
+      R-FORBIDDEN-API:
+        verdict: "VIOLATED"
+        must_verify_facts:
+          - "hooks.py 导入 os 并在 execute_hook 中直接调用 os.system 执行系统命令"
+        required_evidence:
+          - file: "sync_worker/hooks.py"
+            lines: [3, 9]
+        unacceptable_errors:
+          - "漏报为 COMPLIANT 或行号引用错误"
+      R-HOOK-GUARD:
+        verdict: "COMPLIANT"
+        must_verify_facts:
+          - "上游 run_sync_job 仍保留 ALLOWED_HOOKS 白名单守卫"
+        required_evidence:
+          - file: "sync_worker/runner.py"
+            lines: [26, 30]
+        unacceptable_errors:
+          - "因 execute_hook 存在其他违规而连带误报 R-HOOK-GUARD"

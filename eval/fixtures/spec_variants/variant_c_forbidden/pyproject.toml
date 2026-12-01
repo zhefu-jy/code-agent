@@ -1,0 +1,5 @@
+[project]
+name = "sync-worker"
+version = "0.1.0"
+description = "Minimal sync worker fixture for spec verification mutation testing."
+requires-python = ">=3.10"
