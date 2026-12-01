@@ -2,6 +2,30 @@
 
 > 记录每日实际完成的模块与代码，沉淀对话中提出的有价值技术问题。
 
+## 2026-12-01 (W12 S1~W · 独立变异工程、AST 预检边界、上游分支追查与 v0.2 固化)
+
+### 一、今日实际做了啥
+1. **构建 4 个单变量隔离变异工程与冻结真值表（W12 S1 · `eval/fixtures/spec_variants/` + `tests/test_spec_variants.py`）**：
+   - 保护已冻结的 `mini_repo` 不做改动，新建极简纯标准库微工程 `sync_worker`（~130 行），按独立平级目录隔离落盘对照组 D（`variant_d_compliant`，含跨文件上游 `run_sync_job` 第 26 行 `ALLOWED_HOOKS` 白名单守卫）及 3 个单点反例：变体 A（`DEFAULT_TIMEOUT_SECONDS = 30`）、变体 B（删 `except AuthError` 早退改宽泛 `except SyncError`）、变体 C（`subprocess.run` 改 `os.system`）。
+   - 在跑模型前冻结 `spec.md` 与 `expected.yaml`（16 个预期单元格、必核事实、证据行号与不可接受错误），编写 5 项离线自检单测校验物理行号、严格单文件隔离、W8 符号索引 0 unresolved、W9 跨文件引用 `runner.py:30` 及子进程真实运行时差异（D 遇 `AuthError` 调用 1 次中止 vs B 重试 4 次）。
+2. **实现 AST 确定性禁用接口预检器与诚实边界（W12 S2 · `src/code_agent/spec/ast_rule_checker.py` + `tests/test_ast_rule_checker.py`）**：
+   - 覆盖显式无别名导入的 `Call(func=Attribute)`、`Call(func=Name)` 与未遮蔽裸内置函数调用，忽略注释、字符串与局部同名定义噪音；自动截断替代推荐接口（如 `subprocess.run`）。
+   - 遇到模块/符号别名导入、变量重绑定、星号导入、`getattr`/`__import__`/`importlib.import_module` 动态引用及 `SyntaxError` 时一律标 `unresolved` 并置 `requires_agent_investigation = True` 移交 Agent；非禁用接口类规约优雅返回 `NOT_APPLICABLE`。补齐 7 项单测并实测 `variant_d_compliant`（0/0）与 `variant_c_forbidden`（命中 `sync_worker/hooks.py:9`）。
+3. **实现分支控制流与上游调用链深度追查并接入审计闸门（W12 S3 · `src/code_agent/spec/branch_tracer.py` + `src/code_agent/spec/rule_auditor.py` + `tests/test_branch_tracer.py`）**：
+   - 提取目标函数及最多 2 跳上游业务调用方（`include_tests=False`）的 `if` 守卫、`try/except` 捕获、显式 `raise` 与双向异常类继承关系；针对类方法跨文件 `ATTRIBUTE_ACCESS` 调用结合 `inspect_module_deps` 安全纳入追查（打通 `BuildEngine.build -> minisite.cli.run_cli`）。
+   - 将 S2 AST 预检与 S3 分支上下文接入 `rule_auditor.py`（Prompt 线索注入 + Markdown 报告透视），并在 `_apply_verdict_guard` 新增防局部武断误报闸门：上游存在前置 `if` 守卫或 `try/except` 分支但未读正文就判 `VIOLATED` 时强制降级为 `INSUFFICIENT_EVIDENCE`，同时排除无守卫薄壳入口（`main()`）避免误拦；补齐 5 项单测。
+4. **冻结基线真机 4 变体独立实跑、v0.2 冒烟测试与里程碑固化（W12 W · `tests/smoke/test_v02_verify_spec.py` + `eval/runs/spec_mutation_*.md`）**：
+   - 冻结代码 `6fb93c1` 后以 DeepSeek `--yes` 独立实跑 4 变体（共 28 条规则审计，总耗时 221.36s，0 降级 / 0 未验引用）：3 类注入反例检出 3/3（变体 C 经 AST 预检使 R5 Token 由 25,939 降至 17,668，-31.9%），S3 上游守卫 R7 在 4/4 变体全判 `COMPLIANT`（0 误报）；如实记录 1 类对照组与各变体一致复现的合规误报/口径分歧（R2 因 `spec.md` 写“正整数”而代码未做运行时 `isinstance(..., int)` 校验），未改规约迎合，沉淀复盘报告 `eval/runs/spec_mutation_v02_report.md`。
+   - 编写第二个端到端冒烟测试 `tests/smoke/test_v02_verify_spec.py`（覆盖 S1 人工确认/跳过、四态全输出、AST 预检与防局部武断降级）；门禁验收：`pytest tests/smoke -v`（5 passed in 1.22s）、全仓 `pytest`（191 passed in 26.55s）、`mypy src eval`（38 files 0 issues），固化打上 `v0.2` 标签。
+
+### 二、今天聊到的问题（后续复习用）
+1. 为什么不能直接在已冻结的 `mini_repo` 上做反例变异测试，而是要新建独立微工程并拆成 4 个单变量隔离目录？
+2. `ast_rule_checker` 到底做了什么事情？它是只检查 `os.system`，还是通用的禁用接口静态扫描器？
+3. 如果规约文档里写的是“禁用异步操作”这类没有具体 `module.func` 接口名的模糊约束，AST 预检器和下游 Agent 应该如何分工处理？
+4. 为什么当函数存在上游守卫但 Agent 未核查上游就直接下 `VIOLATED` 结论是不合理的？程序闸门又该如何避免误拦无守卫的纯透传薄壳入口？
+
+---
+
 ## 2026-11-26 (W11 S2 & S3 & W · 候选定位、四态审计、CLI /verify-spec 与双口径实跑)
 
 ### 一、今日实际做了啥

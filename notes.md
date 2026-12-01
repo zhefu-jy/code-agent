@@ -821,3 +821,32 @@
 * **Windows 反斜杠与 REPL 容错**：在 Windows 下对命令行参数切词必须使用 `shlex.split(raw_arg, posix=False)` 并手动剥离外层引号，否则 `posix=True` 会直接吞掉 `eval\fixtures\...` 的反斜杠；在交互循环里不能直接让 `argparse.parse_args()` 抛 `SystemExit`，否则输错一个参数整个 CLI 会直接退出。
 * **PyCharm 工作目录坑**：在 PyCharm 中直接右键运行 `src/code_agent/cli.py`，默认 Working directory 是 `src/code_agent` 而非仓库根目录，导致 `--repo .` 扫错目录且找不到 `eval/fixtures/sample_spec.md`。将 Run Configuration 的 Working directory 设为仓库根目录，或在根目录以 `python -m code_agent.cli --repo ...` 启动即可彻底解决。
 * **实测人工确认环收益**：同一份 `sample_spec.md` 在 `mini_repo` 上对照，走人工确认环（S1 修正 R5 缺失配置口径 + 跳过 R6/R7，S2 排除 R5 噪音 `C3`）对比 `--yes` 纯自动：工具调用 `56 → 36`（-35.7%）、Token `157,980 → 106,821`（-32.4%）、耗时 `58.19s → 36.25s`（-37.7%）、程序降级 `2 → 0`。
+
+---
+
+## 二十三、W12 S1~W 变异测试、AST 预检与上游分支追查避坑
+
+### 1. Python 实例方法跨文件调用属于 `ATTRIBUTE_ACCESS`，不能一刀切当噪音丢弃
+* **遇到的问题**：在 `mini_repo` 上测试 `branch_tracer` 从 `BuildEngine.build` 向上追查上游调用方 `run_cli` 时，只追到了 `minisite.cli.main`，反而漏掉了 `minisite/cli.py:67` 处的 `engine.build()`。
+* **坑在哪里**：
+  - Python 是动态类型语言，静态分析无法凭 `engine.build()` 断言局部变量 `engine` 的运行时类型，因此 W9 `find_references` 诚实将其标记为 `ReferenceConfidence.ATTRIBUTE_ACCESS` 而非 `EXPLICIT_IMPORT_CALL`；
+  - 初版 `branch_tracer` 把所有 `ATTRIBUTE_ACCESS` 直接丢进 `unresolved_callers`，导致面向对象的类方法调用链全部断掉。
+* **解决与梳理**：对 `kind == "method"` 的目标符号，结合 `SymbolIndex.inspect_module_deps()` 核验调用方模块是否显式导入了该类所属模块（或同文件）；满足依赖关系时将其纳入上游候选追查，同时**保留原始 `ATTRIBUTE_ACCESS` 可信度标签**，既不盲目猜类型也不截断主干调用链。
+
+### 2. 防局部武断误报闸门的“薄壳入口”误拦陷阱
+* **遇到的问题**：初版 `_find_unread_upstream_guard_callers` 只要规则文本含“上游”字样就要求把所有上游调用方都读一遍才能判 `VIOLATED`，结果导致已有单测 `test_verify_spec_cli.py` 中 `BuildEngine.build` 的真实违规被误降级——因为测试读了 `engine.py` 和 `run_cli`，却没去读只写了一行 `sys.exit(run_cli())` 的 `main()`。
+* **坑在哪里**：
+  - 规则文本里出现“上游”不代表所有更外层的薄壳包装函数都可能承担守卫职责；
+  - 同理在 `variant_b_branch` 中，`run_sync_job` 在调用 `fetch_with_retry`（第 21 行）**之后**的第 26 行才有 `if` 守卫，该守卫不可能兜底保护更早发生的 `fetch_with_retry` 内部重试逻辑。
+* **解决与梳理**：
+  - 利用 AST 行号与控制流拓扑精确界定“潜在上游守卫”：仅当上游调用方在**调用行之前存在 `if` 守卫（`guard.line_number < call_line_number`）**，或**函数内存在 `try/except` 捕获分支**，且账本中未读取其源码正文时，才拦截局部 `VIOLATED` 并强制降级；
+  - 这样既能 100% 拦下只读 `hooks.py` 未读 `runner.py` 前置白名单守卫的误报，又不会误伤 `mini_repo`（`main()` 无守卫无 `try/except`）和变体 B（`fetch_with_retry` 局部内部违规）。
+
+### 3. 静态预检“认得清就加速，认不清就退让”的分工边界
+* **避坑核心**：AST 预检（`ast_rule_checker`）只对语法结构明确的禁用接口（无别名 `Call(func=Attribute)` / `Call(func=Name)` / 裸内置函数）做确定性扫描，遇到别名导入、重绑定、星号导入、`getattr`/`importlib` 必须标 `unresolved` 移交 Agent；遇到“禁用异步操作”这类无明确 API 名的语义规则，直接返回 `NOT_APPLICABLE` 退让给大模型，绝不输出虚假的“0 命中”误导下游。
+* **真机实测收益**：在 `variant_c_forbidden` 上，AST 预检毫秒级命中 `sync_worker/hooks.py:9`，使 R5 审计 Token 从对照组 D 的 `25,939` 降至 `17,668`（-31.9%）。
+
+### 4. 真机变异测试暴露的“规约字面口径 vs 运行时校验”分歧（R2 案例）
+* **遇到的问题**：冻结基线真机实跑 4 个变体（`--yes` 无人工干预）时，3 类注入反例 3/3 精准抓出、R7 上游守卫 4/4 全判 `COMPLIANT`，但对照组 D 及 A/B/C 的 `R2` 全部报 `VIOLATED`。
+* **坑在哪里**：`spec.md:9` 写了“显式校验 `timeout_seconds` 为**正整数**”，而代码只写了 `if timeout_seconds <= 0:`（整数靠静态类型标注 `int`，未写运行时 `isinstance(timeout_seconds, int) and not isinstance(timeout_seconds, bool)`）。模型严格按字面核对后抓出 `1.5` / `True` 穿透漏洞，属于“规约口径严苛度分歧”而非幻觉。
+* **工程认知**：严格遵循“不改规约迎合实跑结果”铁律如实记录该误报与归因；同时再次验证了 W11 S1 人工确认环在源头澄清“仅校验数值正负 vs 运行时强类型检查”的不可替代性。
