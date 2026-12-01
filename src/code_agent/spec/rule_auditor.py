@@ -24,9 +24,22 @@ from code_agent.orchestration.investigator import (
     Investigator,
     ToolCallRecord,
 )
+from code_agent.spec.ast_rule_checker import (
+    AstPrecheckReport,
+    AstPrecheckStatus,
+    format_ast_precheck_for_prompt,
+    precheck_spec_rule,
+)
+from code_agent.spec.branch_tracer import (
+    BranchTraceContext,
+    FunctionBranchSummary,
+    UpstreamCallerSite,
+    build_call_chain_evidence_lines,
+    format_branch_trace_for_prompt,
+    trace_branch_context,
+)
 from code_agent.spec.rule_matcher import RuleCandidateEntry, RuleCandidateMap
 from code_agent.spec.rule_parser import SpecRule
-
 
 class AuditVerdict(str, Enum):
     """规范一致性四态审计判决枚举。"""
@@ -105,6 +118,14 @@ class RuleAuditResult(BaseModel):
     coordinate_only_citation_count: int = 0
     unverified_citation_count: int = 0
     verification_warnings: list[str] = Field(default_factory=list)
+    ast_precheck_summary: str = Field(
+        default="",
+        description="W12 S2 AST 确定性禁用接口预检摘要（不适用时为空）",
+    )
+    call_chain_evidence: list[str] = Field(
+        default_factory=list,
+        description="W12 S3 分支条件、异常捕获、上游调用链与异常继承静态上下文摘要",
+    )
     cost: AuditCostSummary = Field(default_factory=AuditCostSummary)
 
 
@@ -196,8 +217,13 @@ _SECTION_HEADERS: tuple[tuple[str, str], ...] = (
 )
 
 
-def build_audit_question(entry: RuleCandidateEntry) -> str:
-    """将单条已确认规则与 S2 生效候选打包为交给 Investigator 的审计任务描述。"""
+def build_audit_question(
+    entry: RuleCandidateEntry,
+    *,
+    ast_precheck: AstPrecheckReport | None = None,
+    branch_context: BranchTraceContext | None = None,
+) -> str:
+    """将单条已确认规则、S2 生效候选与 W12 AST/分支预检线索打包为审计任务描述。"""
     rule = entry.rule
     loc = rule.source_location
     cond_text = "；".join(rule.conditions) if rule.conditions else "无特殊前提或例外"
@@ -230,10 +256,19 @@ def build_audit_question(entry: RuleCandidateEntry) -> str:
             "严禁仅凭未搜到就判 VIOLATED。"
         )
 
+    if ast_precheck is not None:
+        ast_block = format_ast_precheck_for_prompt(ast_precheck)
+        if ast_block:
+            lines.extend(["", ast_block])
+
+    if branch_context is not None:
+        branch_block = format_branch_trace_for_prompt(branch_context)
+        if branch_block:
+            lines.extend(["", branch_block])
+
     lines.append("")
     lines.append("请调工具取证后，严格按 VERDICT + 四板块格式输出最终审计判决。")
     return "\n".join(lines)
-
 
 def _parse_audit_answer(answer: str) -> tuple[AuditVerdict | None, dict[str, str]]:
     """从 Investigator 原始回答中提取四态 VERDICT 标签与四个固定板块正文。"""
@@ -317,11 +352,58 @@ def _convert_evidence_refs(items: tuple[EvidenceItem, ...]) -> list[AuditEvidenc
     ]
 
 
+def _has_read_function_body(
+    func: FunctionBranchSummary,
+    evidence_items: tuple[EvidenceItem, ...],
+) -> bool:
+    """判断账本中是否已通过 read_file_snippet 读取过目标函数的源码正文区间。"""
+    for item in evidence_items:
+        if item.kind != EvidenceKind.SNIPPET_BODY:
+            continue
+        if item.file_path != func.file_path:
+            continue
+        start_line, end_line = item.line_range
+        if start_line <= func.end_line and end_line >= func.start_line:
+            return True
+    return False
+
+
+def _find_unread_upstream_guard_callers(
+    rule: SpecRule,
+    branch_context: BranchTraceContext | None,
+    evidence_items: tuple[EvidenceItem, ...],
+) -> list[UpstreamCallerSite]:
+    """筛出存在潜在上游守卫或异常捕获、但尚未读取源码正文的上游调用方。"""
+    if (
+        branch_context is None
+        or not branch_context.is_branch_rule
+        or not branch_context.upstream_callers
+    ):
+        return []
+
+    unread: list[UpstreamCallerSite] = []
+    for site in branch_context.upstream_callers:
+        caller = site.caller_summary
+        has_prior_guard = any(
+            g.line_number < site.call_line_number for g in caller.guards
+        )
+        has_exc_handler = bool(caller.exception_handlers)
+        # 仅当上游确实存在前置条件守卫或 try/except 兜底分支时，才强制要求先读上游再判 VIOLATED；
+        # 纯透传薄壳入口（既无守卫又无异常捕获，如 main() -> sys.exit(run_cli())）不误拦
+        if not (has_prior_guard or has_exc_handler):
+            continue
+        if not _has_read_function_body(caller, evidence_items):
+            unread.append(site)
+    return unread
+
 def _apply_verdict_guard(
     *,
     raw_verdict: AuditVerdict | None,
     inv_result: InvestigationResult,
     verification: EvidenceVerification | None,
+    rule: SpecRule | None = None,
+    ast_precheck: AstPrecheckReport | None = None,
+    branch_context: BranchTraceContext | None = None
 ) -> tuple[AuditVerdict, bool, str, list[str]]:
     """
     程序级防幻觉降级闸门：结合 W10 证据账本核验与运行状态裁决最终四态。
@@ -412,6 +494,24 @@ def _apply_verdict_guard(
                 "禁止仅凭搜索单行预览、符号坐标或猜测判违规",
                 extra_warnings,
             )
+        if rule is not None:
+            unread_callers = _find_unread_upstream_guard_callers(
+                rule=rule,
+                branch_context=branch_context,
+                evidence_items=inv_result.evidence_items,
+            )
+            if unread_callers:
+                caller_desc = "、".join(
+                    f"{c.caller_summary.symbol_fqn}({c.caller_summary.file_path}:{c.caller_summary.start_line}-{c.caller_summary.end_line})"
+                    for c in unread_callers[:3]
+                )
+                return (
+                    AuditVerdict.INSUFFICIENT_EVIDENCE,
+                    True,
+                    f"分支/守卫类条款存在潜在上游守卫调用方 [{caller_desc}]，"
+                    "但本次审计未读取其源码正文，禁止仅凭局部函数武断断言 VIOLATED",
+                    extra_warnings,
+                )
         if verified_body < 1 and bound_body_count >= 1:
             extra_warnings.append(
                 f"已通过 {bound_body_count} 个已读正文证据编号 [E#] 核验实现正文"
@@ -436,6 +536,11 @@ def _apply_verdict_guard(
             extra_warnings.append(
                 f"已通过 {bound_body_count} 个已读正文证据编号 [E#] 核验实现正文"
                 "（提示：部分路径未按 [file:start-end] 方括号格式书写）"
+            )
+        if ast_precheck is not None and ast_precheck.unresolved:
+            extra_warnings.append(
+                f"AST 预检存在 {len(ast_precheck.unresolved)} 处未解析项（别名/动态引用），"
+                "请确认 Agent 已逐一核实"
             )
     elif raw_verdict == AuditVerdict.NOT_APPLICABLE:
         if not successful_tools:
@@ -482,7 +587,22 @@ def audit_rule(
             had_human_candidate_intervention=entry.has_human_intervention,
         )
 
-    question = build_audit_question(entry)
+    ast_precheck = precheck_spec_rule(
+        project_root,
+        entry.rule,
+        structure=symbol_index.structure if symbol_index is not None else None,
+    )
+    branch_context = trace_branch_context(
+        entry,
+        project_root=project_root,
+        symbol_index=symbol_index,
+    )
+
+    question = build_audit_question(
+        entry,
+        ast_precheck=ast_precheck,
+        branch_context=branch_context,
+    )
     engine = Investigator(
         project_root=project_root,
         model=model,
@@ -499,6 +619,9 @@ def audit_rule(
         raw_verdict=raw_verdict,
         inv_result=inv_result,
         verification=verification,
+        rule=entry.rule,
+        ast_precheck=ast_precheck,
+        branch_context=branch_context,
     )
 
     warnings: list[str] = []
@@ -507,6 +630,17 @@ def audit_rule(
     warnings.extend(extra_warnings)
 
     investigated_scope = _collect_investigated_scope(entry, inv_result.tool_records)
+    ast_summary = ""
+    if ast_precheck.status != AstPrecheckStatus.NOT_APPLICABLE:
+        ast_summary = (
+            f"status={ast_precheck.status.value}, "
+            f"targets={','.join(ast_precheck.target_apis)}, "
+            f"findings={len(ast_precheck.findings)}, "
+            f"unresolved={len(ast_precheck.unresolved)}"
+        )
+        investigated_scope.append(f"ast_precheck:{ast_summary}")
+
+    call_chain_evidence = build_call_chain_evidence_lines(branch_context)
     evidence_refs = _convert_evidence_refs(inv_result.evidence_items)
 
     return RuleAuditResult(
@@ -539,6 +673,8 @@ def audit_rule(
             verification.unverified_count if verification is not None else 0
         ),
         verification_warnings=warnings,
+        ast_precheck_summary=ast_summary,
+        call_chain_evidence=call_chain_evidence,
         cost=AuditCostSummary(
             turns_used=inv_result.budget.turns_used,
             tool_calls_used=inv_result.budget.tool_calls_used,
@@ -693,6 +829,12 @@ def format_audit_report_markdown(report: SpecAuditReport) -> str:
         lines.append("")
         scope_text = "；".join(res.investigated_scope) if res.investigated_scope else "无工具探查记录"
         lines.append(f"- **已调查范围（程序实录）**: {scope_text}")
+        if res.ast_precheck_summary:
+            lines.append(f"- **AST 确定性预检**: `{res.ast_precheck_summary}`")
+        if res.call_chain_evidence:
+            lines.append("- **分支与上游调用链静态上下文**:")
+            for chain_line in res.call_chain_evidence:
+                lines.append(f"  - {chain_line}")
         if res.missing_clues:
             lines.append(f"- **缺失线索/盲区**: {res.missing_clues}")
         if res.recommendation:

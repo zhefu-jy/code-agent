@@ -56,6 +56,18 @@ from code_agent.spec.ast_rule_checker import (
     format_ast_precheck_for_prompt,
     precheck_spec_rule,
 )
+from code_agent.spec.branch_tracer import (
+    BranchTraceContext,
+    ExceptionHandlerInfo,
+    ExceptionHierarchyHint,
+    FunctionBranchSummary,
+    GuardConditionInfo,
+    UpstreamCallerSite,
+    build_call_chain_evidence_lines,
+    format_branch_trace_for_prompt,
+    is_branch_or_guard_rule,
+    trace_branch_context,
+)
 
 __all__ = [
     "AuditCostSummary",
@@ -106,4 +118,14 @@ __all__ = [
     "extract_forbidden_api_targets",
     "format_ast_precheck_for_prompt",
     "precheck_spec_rule",
+    "BranchTraceContext",
+    "ExceptionHandlerInfo",
+    "ExceptionHierarchyHint",
+    "FunctionBranchSummary",
+    "GuardConditionInfo",
+    "UpstreamCallerSite",
+    "build_call_chain_evidence_lines",
+    "format_branch_trace_for_prompt",
+    "is_branch_or_guard_rule",
+    "trace_branch_context",
 ]
