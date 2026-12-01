@@ -44,6 +44,19 @@ from code_agent.spec.rule_parser import (
     skip_rule,
 )
 
+from code_agent.spec.ast_rule_checker import (
+    AstCallFinding,
+    AstCallForm,
+    AstPrecheckReport,
+    AstPrecheckStatus,
+    AstUnresolvedItem,
+    AstUnresolvedReason,
+    check_forbidden_calls_in_project,
+    extract_forbidden_api_targets,
+    format_ast_precheck_for_prompt,
+    precheck_spec_rule,
+)
+
 __all__ = [
     "AuditCostSummary",
     "AuditEvidenceRef",
@@ -83,4 +96,14 @@ __all__ = [
     "parse_spec_rules",
     "remove_candidate",
     "skip_rule",
+    "AstCallFinding",
+    "AstCallForm",
+    "AstPrecheckReport",
+    "AstPrecheckStatus",
+    "AstUnresolvedItem",
+    "AstUnresolvedReason",
+    "check_forbidden_calls_in_project",
+    "extract_forbidden_api_targets",
+    "format_ast_precheck_for_prompt",
+    "precheck_spec_rule",
 ]
