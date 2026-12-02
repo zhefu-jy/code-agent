@@ -31,6 +31,7 @@ from code_agent.tools.reference_tools import (
     _extract_local_bindings,
     _resolve_module_identity,
     _resolve_relative_module,
+    build_reexport_map,
 )
 from code_agent.vcs.diff_parser import (
     REF_EMPTY_TREE,
@@ -393,6 +394,7 @@ def _scan_unit_for_target(
     include_attribute_access: bool,
     include_import_statements: bool,
     max_line_chars: int,
+    reexport_map: dict[tuple[str, str], tuple[str, str]] | None = None,
 ) -> list[SymbolReferenceHit]:
     """在已解析文件单元中扫描单个目标符号的全部引用。"""
     hits: list[SymbolReferenceHit] = []
@@ -434,6 +436,7 @@ def _scan_unit_for_target(
         targets=(spec,),
         include_attribute_access=include_attribute_access,
         max_line_chars=max_line_chars,
+        reexport_map=reexport_map,
     )
     visitor.visit(unit.tree)
 
@@ -591,6 +594,14 @@ def fanout_symbol_impacts(
         if item.new_location is not None and item.new_location.module_name:
             known_modules.add(item.new_location.module_name)
 
+    # 构建静态包重导出映射，确保经 __init__.py 重导出的符号调用点不会被漏检
+    trees_by_module = {
+        unit.source_module: (unit.tree, unit.is_package)
+        for unit in parsed_units
+        if unit.source_module and unit.caller_scope == CallerScope.BUSINESS
+    }
+    reexport_map = build_reexport_map(trees_by_module, known_modules)
+
     entries: list[SymbolFanoutEntry] = []
     for changed_symbol in symbol_map.changed_symbols:
         query_targets = _build_query_targets(changed_symbol)
@@ -607,6 +618,7 @@ def fanout_symbol_impacts(
                         include_attribute_access=include_attribute_access,
                         include_import_statements=include_imports,
                         max_line_chars=max_line_chars,
+                        reexport_map=reexport_map,
                     )
                 )
 

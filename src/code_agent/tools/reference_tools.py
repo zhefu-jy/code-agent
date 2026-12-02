@@ -207,6 +207,64 @@ def _dotted_expr(node: ast.AST) -> str | None:
     return None
 
 
+def build_reexport_map(
+        trees_by_module: dict[str, tuple[ast.AST, bool]],
+        known_modules: set[str],
+) -> dict[tuple[str, str], tuple[str, str]]:
+    """
+    基于顶层静态 from-import 构建跨模块/包 __init__.py 重导出映射表：
+        (exporter_module, exported_name) -> (origin_module, origin_name)
+    支持多跳静态传递并带环检测，绝不执行动态代码。
+    """
+    direct: dict[tuple[str, str], tuple[str, str]] = {}
+    for mod_name, (tree, is_package) in trees_by_module.items():
+        if not mod_name or not isinstance(tree, ast.Module):
+            continue
+        for node in tree.body:
+            if not isinstance(node, ast.ImportFrom):
+                continue
+            if node.level > 0:
+                base_mod = _resolve_relative_module(mod_name, is_package, node.level, node.module)
+            else:
+                base_mod = node.module or ""
+            if not base_mod:
+                continue
+            for alias in node.names:
+                if alias.name == "*":
+                    continue
+                exported_name = alias.asname or alias.name
+                sub_mod = f"{base_mod}.{alias.name}"
+                # 若导入的是子模块本身而非模块内符号，则不作为符号重导出登记
+                if sub_mod in known_modules or any(
+                    m.startswith(f"{sub_mod}.") for m in known_modules
+                ):
+                    continue
+                direct[(mod_name, exported_name)] = (base_mod, alias.name)
+
+    resolved: dict[tuple[str, str], tuple[str, str]] = {}
+    for key, target in direct.items():
+        cur = target
+        visited = {key}
+        hops = 0
+        while cur in direct and cur not in visited and hops < 8:
+            visited.add(cur)
+            cur = direct[cur]
+            hops += 1
+        resolved[key] = cur
+    return resolved
+
+
+def _resolve_reexported_symbol(
+        module_name: str,
+        symbol_name: str,
+        reexport_map: dict[tuple[str, str], tuple[str, str]] | None,
+) -> tuple[str, str]:
+    """若 (module_name, symbol_name) 为静态包重导出别名，则还原其真实定义 (origin_mod, origin_name)。"""
+    if not reexport_map:
+        return (module_name, symbol_name)
+    return reexport_map.get((module_name, symbol_name), (module_name, symbol_name))
+
+
 class _ReferenceVisitor(ast.NodeVisitor):
     """基于单文件 AST 与导入绑定的候选引用扫描器。"""
 
@@ -220,6 +278,7 @@ class _ReferenceVisitor(ast.NodeVisitor):
             targets: tuple[_TargetSpec, ...],
             include_attribute_access: bool,
             max_line_chars: int,
+            reexport_map: dict[tuple[str, str], tuple[str, str]] | None = None,
     ) -> None:
         self.file_posix = file_posix
         self.scope: Literal["source", "test"] = scope
@@ -228,6 +287,7 @@ class _ReferenceVisitor(ast.NodeVisitor):
         self.targets = targets
         self.include_attribute_access = include_attribute_access
         self.max_line_chars = max_line_chars
+        self.reexport_map = reexport_map
         self.class_stack: list[str] = []
         self.items: list[ReferenceItem] = []
 
@@ -326,16 +386,24 @@ class _ReferenceVisitor(ast.NodeVisitor):
                 )
                 continue
 
-            # 2. 跨文件通过 from mod import sym [as alias] 显式绑定
+            # 2. 跨文件通过 from mod import sym [as alias] 显式绑定（支持包 __init__.py 静态重导出还原）
             if not is_same_file and node.id in self.bindings.symbol_aliases:
                 bound_mod, orig_name = self.bindings.symbol_aliases[node.id]
-                if bound_mod == sym.module_name and orig_name == sym.name:
+                resolved_mod, resolved_name = _resolve_reexported_symbol(
+                    bound_mod, orig_name, self.reexport_map
+                )
+                if resolved_mod == sym.module_name and resolved_name == sym.name:
+                    via_note = (
+                        f"（经 {bound_mod}.{orig_name} 重导出）"
+                        if (bound_mod, orig_name) != (resolved_mod, resolved_name)
+                        else ""
+                    )
                     self._add_item(
                         lineno=node.lineno,
                         col_offset=node.col_offset,
                         confidence=ReferenceConfidence.EXPLICIT_IMPORT_CALL,
                         target_fqn=sym.fqn,
-                        detail=f"通过显式导入 {bound_mod}.{orig_name}（局部名 {node.id}）引用。",
+                        detail=f"通过显式导入 {resolved_mod}.{resolved_name}{via_note}（局部名 {node.id}）引用。",
                     )
                     continue
 
@@ -377,23 +445,27 @@ class _ReferenceVisitor(ast.NodeVisitor):
                     )
                     continue
 
-                # 2. 通过模块别名访问（如 engine.BuildEngine / m.execute_query）
+                # 2. 通过模块别名访问（如 engine.BuildEngine / tenacity.retry_base，支持包重导出还原）
                 if (
                         owner_expr is not None
                         and owner_expr in self.bindings.module_aliases
-                        and self.bindings.module_aliases[owner_expr] == sym.module_name
                         and sym.kind in ("function", "class", "constant")
                 ):
-                    self._add_item(
-                        lineno=node.lineno,
-                        col_offset=node.col_offset,
-                        confidence=ReferenceConfidence.EXPLICIT_IMPORT_CALL,
-                        target_fqn=sym.fqn,
-                        detail=f"通过显式模块前缀 {owner_expr}.{node.attr} 引用。",
+                    aliased_mod = self.bindings.module_aliases[owner_expr]
+                    resolved_mod, resolved_name = _resolve_reexported_symbol(
+                        aliased_mod, node.attr, self.reexport_map
                     )
-                    continue
+                    if resolved_mod == sym.module_name and resolved_name == sym.name:
+                        self._add_item(
+                            lineno=node.lineno,
+                            col_offset=node.col_offset,
+                            confidence=ReferenceConfidence.EXPLICIT_IMPORT_CALL,
+                            target_fqn=sym.fqn,
+                            detail=f"通过显式模块前缀 {owner_expr}.{node.attr} 引用。",
+                        )
+                        continue
 
-                # 3. 通过显式类符号调用类方法/静态属性（如 BuildEngine.build）
+                # 3. 通过显式类符号调用类方法/静态属性（如 BuildEngine.build，支持包重导出还原）
                 if (
                         sym.kind == "method"
                         and target.owner_class_name is not None
@@ -409,15 +481,19 @@ class _ReferenceVisitor(ast.NodeVisitor):
                         )
                         continue
                     bound = self.bindings.symbol_aliases.get(owner_expr)
-                    if bound == (sym.module_name, target.owner_class_name):
-                        self._add_item(
-                            lineno=node.lineno,
-                            col_offset=node.col_offset,
-                            confidence=ReferenceConfidence.EXPLICIT_IMPORT_CALL,
-                            target_fqn=sym.fqn,
-                            detail=f"通过显式导入类 {owner_expr}.{node.attr} 引用。",
+                    if bound is not None:
+                        resolved_bound = _resolve_reexported_symbol(
+                            bound[0], bound[1], self.reexport_map
                         )
-                        continue
+                        if resolved_bound == (sym.module_name, target.owner_class_name):
+                            self._add_item(
+                                lineno=node.lineno,
+                                col_offset=node.col_offset,
+                                confidence=ReferenceConfidence.EXPLICIT_IMPORT_CALL,
+                                target_fqn=sym.fqn,
+                                detail=f"通过显式导入类 {owner_expr}.{node.attr} 引用。",
+                            )
+                            continue
 
                 # 4. 其余未知接收者对象的同名属性访问（如 instance.build()）
                 if self.include_attribute_access:
@@ -442,6 +518,7 @@ def _scan_single_file(
         targets: tuple[_TargetSpec, ...],
         include_attribute_access: bool,
         max_line_chars: int,
+        reexport_map: dict[tuple[str, str], tuple[str, str]] | None = None,
 ) -> list[ReferenceItem] | None:
     """扫描单个 Python 文件的候选引用；读取或语法错误时返回 None。"""
     full_path = project_root / rel_path
@@ -464,6 +541,7 @@ def _scan_single_file(
         targets=targets,
         include_attribute_access=include_attribute_access,
         max_line_chars=max_line_chars,
+        reexport_map=reexport_map,
     )
     visitor.visit(tree)
 
@@ -694,6 +772,19 @@ def find_references(
     if include_tests:
         file_jobs.extend((path, "test") for path in structure.test_files)
 
+    # 预先采集源码模块的静态包重导出映射，使经 __init__.py 重导出的符号也能被精准跟踪
+    trees_by_module: dict[str, tuple[ast.AST, bool]] = {}
+    for rel_path in structure.source_files:
+        try:
+            src_text = (structure.project_root / rel_path).read_text(encoding="utf-8")
+            parsed_tree = ast.parse(src_text, filename=rel_path.as_posix())
+        except (OSError, UnicodeDecodeError, SyntaxError):
+            continue
+        src_mod, is_pkg = _resolve_module_identity(rel_path, structure.source_roots)
+        if src_mod:
+            trees_by_module[src_mod] = (parsed_tree, is_pkg)
+    reexport_map = build_reexport_map(trees_by_module, known_modules)
+
     all_items: list[ReferenceItem] = []
     scanned_files = 0
     skipped_files = 0
@@ -707,6 +798,7 @@ def find_references(
             targets=targets,
             include_attribute_access=include_attribute_access,
             max_line_chars=max_line_chars,
+            reexport_map=reexport_map,
         )
         if file_items is None:
             skipped_files += 1

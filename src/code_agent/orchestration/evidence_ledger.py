@@ -339,26 +339,29 @@ class EvidenceLedger:
                     matched_evidence_ids=matched_ids,
                     detail=f"引用 {cit.raw_text} 已被已读正文区间 [{start}, {end}] 完整覆盖。",
                 )
-        # 未被正文覆盖时，检查是否仅落在单行命中或符号坐标中
-        coord_items = [
-            item
-            for item in same_file_items
-            if item.kind != EvidenceKind.SNIPPET_BODY
-            and item.line_range[0] <= cit.start_line
-            and cit.end_line <= item.line_range[1]
+        # 未被正文覆盖时，检查是否落在非正文证据（支持连续单行 text_match/reference_match 区间合并，断档仍判 UNVERIFIED）
+        non_body_items = [
+            item for item in same_file_items if item.kind != EvidenceKind.SNIPPET_BODY
         ]
-        if coord_items:
-            matched_ids = tuple(item.id for item in coord_items)
-            kinds = ", ".join(sorted({item.kind.value for item in coord_items}))
-            return CitationVerificationItem(
-                citation=cit,
-                status=CitationCheckStatus.COORDINATE_ONLY,
-                matched_evidence_ids=matched_ids,
-                detail=(
-                    f"引用 {cit.raw_text} 仅命中 {kinds}（{', '.join(matched_ids)}），"
-                    "尚未通过 read_file_snippet 读取完整源码正文，不可直接充当实现逻辑依据。"
-                ),
-            )
+        merged_coord_ranges = _merge_line_ranges([item.line_range for item in non_body_items])
+        for start, end in merged_coord_ranges:
+            if start <= cit.start_line and cit.end_line <= end:
+                matched_items = [
+                    item
+                    for item in non_body_items
+                    if not (item.line_range[1] < cit.start_line or item.line_range[0] > cit.end_line)
+                ]
+                matched_ids = tuple(item.id for item in matched_items)
+                kinds = ", ".join(sorted({item.kind.value for item in matched_items}))
+                return CitationVerificationItem(
+                    citation=cit,
+                    status=CitationCheckStatus.COORDINATE_ONLY,
+                    matched_evidence_ids=matched_ids,
+                    detail=(
+                        f"引用 {cit.raw_text} 仅命中 {kinds}（{', '.join(matched_ids)}），"
+                        "尚未通过 read_file_snippet 读取完整源码正文，不可直接充当实现逻辑依据。"
+                    ),
+                )
         return CitationVerificationItem(
             citation=cit,
             status=CitationCheckStatus.UNVERIFIED,

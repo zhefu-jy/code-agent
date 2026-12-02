@@ -2,6 +2,21 @@
 
 > 记录每日实际完成的模块与代码，沉淀对话中提出的有价值技术问题。
 
+## 2026-12-02 (W15 S1~W · 陌生开源工程盲测、通用结构修复与能力边界支持矩阵)
+
+### 一、今日实际做了啥
+1. **引入第二陌生纯 Python 开源工程并完成冻结基线盲测（W15 S1~S2 · `eval/fixtures/external_target/` + `eval/fixtures/external_target_spec.md` + `eval/runs/w15_external_blind_report.md`）**：
+   - 引入纯 Python 开源库 `tenacity`（12 文件 / 2,155 行，平铺 + 嵌套子包 `asyncio` + 大量 `__init__.py` 重导出），无需修改业务代码直接建库成功（`layout=flat`，12 模块 / 237 符号 / 128 导入边 / ~31 ms）。
+   - 在冻结基线 `e62b4b9` 上以真实 DeepSeek 跑完 3 类独立盲测任务并留存原始轨迹：① `/investigate`（10 步 / 45,443 tok / 21 处正文覆盖 0 未验）；② `/verify-spec --yes`（4 条规则 3 符合 / 1 误降级）；③ PR Diff 影响审查（暴露跨 `__init__.py` 重导出引用漏检）。
+2. **定位两项通用结构缺陷并完成零硬编码修复（W15 S3 · `reference_tools.py` + `impact_fanout.py` + `evidence_ledger.py` + `tests/test_generalization_fixes.py`）**：
+   - 在 `reference_tools.py` 新增带环检测的静态 `build_reexport_map`，并在 `find_references` 与 `impact_fanout` 统一还原经 `__init__.py` 重导出的跨模块符号与模块前缀引用。
+   - 在 `evidence_ledger.py` 对非正文证据（`TEXT_MATCH`/`REFERENCE_MATCH`）启用连续区间合并归入 `COORDINATE_ONLY`，消除连续单行命中被误判 `UNVERIFIED` 的误降级，同时保持断档严格拒判防幻觉。
+3. **跨工程复测、独立未调优验收与权威矩阵发布（W15 W · `docs/能力边界与支持矩阵.md` + `eval/runs/w15_cross_project_report.md`）**：
+   - 开发集复测精准补齐 `tenacity/asyncio/__init__.py` 与 `tenacity/asyncio/retry.py`；另设未参与调优的独立任务（修改 `tenacity/before.py:before_nothing` 签名）零接触验证一次命中预期；沉淀权威支持矩阵文档。
+   - 门禁验收：全仓 `pytest`（225 passed in 51.64s）、`mypy src eval`（45 files 0 issues）、`test_generalization_fixes.py` `mypy` 0 issues。
+
+---
+
 ## 2026-12-02 (W14 S1~W · 契约破坏比对、受控测试前后对比、严谨免责报告与 v0.3 固化)
 
 ### 一、今日实际做了啥
