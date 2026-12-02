@@ -1,7 +1,9 @@
 import argparse
+import logging
 import sys
 from pathlib import Path
 from collections import Counter
+from collections.abc import Callable, Sequence
 from code_agent.analyzer.symbol_index import SymbolIndex, build_symbol_index
 # 确保在任意工作目录下直接执行此脚本都能正确找到包
 src_dir = str(Path(__file__).resolve().parent.parent)
@@ -15,12 +17,17 @@ from code_agent.core.query_engine import (
     build_retriever_for_project,
     execute_query,
 )
-from collections.abc import Callable
 from dataclasses import dataclass
 import shlex
 
-from code_agent.orchestration import InvestigationBudget
+from code_agent.orchestration import (
+    InvestigationBudget,
+    InvestigationStatus,
+    format_investigation_report,
+    investigate,
+)
 from code_agent.spec import (
+    AuditVerdict,
     RuleCandidateMap,
     SpecAuditReport,
     audit_candidate_map,
@@ -32,7 +39,6 @@ from code_agent.spec import (
     match_rules_to_candidates,
     parse_spec_rules,
 )
-from code_agent.orchestration import format_investigation_report, investigate
 from code_agent.vcs import (
     DiffImpactReport,
     DiffScope,
@@ -42,6 +48,10 @@ from code_agent.vcs import (
 )
 from typing import Any
 from code_agent.index.hybrid_retriever import HybridSearchResult
+
+EXIT_OK = 0
+EXIT_ERROR = 1
+EXIT_FINDINGS = 2
 MAX_REVIEW_LINES = 800
 _SEVERITY_TAG: dict[Severity, str] = {
     Severity.FATAL: "🛑 FATAL  ",
@@ -645,20 +655,134 @@ def handle_review_diff(
 
 
 
-def main() -> None:
-    parser = argparse.ArgumentParser(description="Code-Agent 智能代码与规范交互终端")
-    parser.add_argument("--repo", "-r", type=str, default=".", help="目标工程根目录 (默认为当前目录)")
-    parser.add_argument("--retriever", choices=["hybrid", "bm25", "vector"], default="hybrid",
-                        help="检索策略 (默认 hybrid)")
-    args = parser.parse_args()
-    repo_root = Path(args.repo).resolve()
-    if not repo_root.exists():
-        print(f"❌ 指定的工程根目录不存在: {repo_root}")
-        return
+def _configure_logging(level_name: str) -> None:
+    """统一配置 CLI 标准日志级别（同时兼容 loguru，若已安装）。"""
+    level = getattr(logging, level_name.upper(), logging.WARNING)
+    logging.basicConfig(
+        level=level,
+        format="%(levelname)s %(name)s: %(message)s",
+        force=True,
+    )
+    try:
+        from loguru import logger as loguru_logger
 
+        loguru_logger.remove()
+        loguru_logger.add(sys.stderr, level=level_name.upper())
+    except Exception:
+        pass
+
+
+def _build_cli_parser() -> argparse.ArgumentParser:
+    """构建统一顶层 CLI 参数解析器：支持 explore / verify-spec / review-diff 与默认交互 REPL。"""
+    common = argparse.ArgumentParser(add_help=False)
+    common.add_argument(
+        "--repo",
+        "-r",
+        type=str,
+        default=None,
+        help="目标工程根目录 (默认为当前目录)",
+    )
+    common.add_argument(
+        "--log-level",
+        choices=["DEBUG", "INFO", "WARNING", "ERROR"],
+        default=None,
+        help="统一日志级别 (默认 WARNING)",
+    )
+
+    parser = argparse.ArgumentParser(
+        prog="code-agent",
+        description="Code-Agent 智能代码调查、规范核查与变更审查统一命令行套件",
+        parents=[common],
+    )
+    parser.add_argument(
+        "--retriever",
+        choices=["hybrid", "bm25", "vector"],
+        default="hybrid",
+        help="交互模式默认检索策略 (默认 hybrid)",
+    )
+
+    subparsers = parser.add_subparsers(dest="command", metavar="{explore,verify-spec,review-diff}")
+
+    # 1. code-agent explore
+    explore_parser = subparsers.add_parser(
+        "explore",
+        parents=[common],
+        help="多步代码调查并输出带证据底账的结构化报告",
+    )
+    explore_parser.add_argument("question", type=str, help="待调查的代码问题")
+    explore_parser.add_argument("--out", "-o", type=str, default=None, help="将调查报告写入指定文件")
+    explore_parser.add_argument("--max-turns", type=int, default=6, help="调查最大对话轮数 (默认 6)")
+    explore_parser.add_argument("--max-tools", type=int, default=12, help="最大工具调用次数 (默认 12)")
+    explore_parser.add_argument("--max-tokens", type=int, default=100_000, help="单次调查 Token 上限")
+
+    # 2. code-agent verify-spec
+    spec_parser = subparsers.add_parser(
+        "verify-spec",
+        parents=[common],
+        help="规范文档拆解、候选定位与四态一致性审计",
+    )
+    spec_parser.add_argument("spec_file", type=str, help="规约 Markdown 文件路径")
+    spec_parser.add_argument("--out", "-o", type=str, default=None, help="将审计 Markdown 报告写入文件")
+    spec_parser.add_argument("--yes", "-y", action="store_true", help="跳过人工交互确认（自动确认全部规则）")
+    spec_parser.add_argument(
+        "--retriever",
+        choices=["hybrid", "bm25", "vector"],
+        default="hybrid",
+        help="候选定位检索策略 (默认 hybrid)",
+    )
+    spec_parser.add_argument(
+        "--fail-on-violation",
+        action="store_true",
+        help="存在 VIOLATED 违规条款时返回退出码 2（便于 CI 门禁）",
+    )
+
+    # 3. code-agent review-diff
+    diff_parser = subparsers.add_parser(
+        "review-diff",
+        parents=[common],
+        help="Git Diff 双侧符号映射、业务/测试分离扇出、契约比对与四板块影响审查",
+    )
+    diff_parser.add_argument(
+        "revision_range",
+        nargs="?",
+        default=None,
+        help="可选提交或区间（如 HEAD、HEAD~1..HEAD、main...feature）",
+    )
+    scope_group = diff_parser.add_mutually_exclusive_group()
+    scope_group.add_argument("--staged", "--cached", action="store_true", dest="staged", help="审查暂存区改动")
+    scope_group.add_argument("--worktree", action="store_true", help="审查工作区未暂存改动")
+    scope_group.add_argument("--head", action="store_true", help="审查 HEAD 到工作区全部本地未提交改动")
+    diff_parser.add_argument("--out", "-o", type=str, default=None, help="将审查 Markdown 报告写入文件")
+    diff_parser.add_argument("--no-attr", action="store_true", help="忽略同名属性存疑引用")
+    diff_parser.add_argument(
+        "--run-tests",
+        action="store_true",
+        help="显式授权在独立隔离副本中执行修改前/后候选测试对比",
+    )
+    diff_parser.add_argument(
+        "--test-timeout",
+        type=int,
+        default=30,
+        help="单次测试副本执行超时秒数 (默认 30)",
+    )
+    diff_parser.add_argument(
+        "--fail-on-breaking",
+        action="store_true",
+        help="存在确认破坏性变更风险时返回退出码 2（便于 CI 门禁）",
+    )
+
+    return parser
+
+
+def _run_interactive_repl(
+    repo_root: Path,
+    *,
+    retriever_type: str,
+) -> int:
+    """运行交互式命令行会话（保持原有斜杠命令完全兼容）。"""
     print("=" * 64)
     print(f"📦 正在为目标工程构建检索索引: {repo_root} ...")
-    retriever = build_retriever_for_project(repo_root, retriever_type=args.retriever)
+    retriever = build_retriever_for_project(repo_root, retriever_type=retriever_type)
     symbol_index = build_symbol_index(repo_root)
     code_count = sum(1 for c in retriever.chunks if c.source_type == "code")
     doc_count = sum(1 for c in retriever.chunks if c.source_type == "doc")
@@ -685,12 +809,11 @@ def main() -> None:
         except (KeyboardInterrupt, EOFError):
             print("\n👋 已退出。")
             break
-        if input_question.lower() == 'exit':
+        if input_question.lower() == "exit":
             print("👋 再见！")
             break
         if not input_question:
             continue
-        # 1. 拦截 /search 命令
         if input_question.startswith("/search"):
             query = input_question.replace("/search", "").strip()
             if not query:
@@ -714,7 +837,7 @@ def main() -> None:
                         score_info = f"融合分: {hit.score:.4f} (BM25: {hit.bm25_norm_score:.2f} | 向量: {hit.vec_norm_score:.2f})"
                     else:
                         chunk, score = hit
-                        hit_tag = f"[{args.retriever.upper()} 命中]"
+                        hit_tag = f"[{retriever_type.upper()} 命中]"
                         score_info = f"得分: {score:.2f}"
                     display_file = to_repo_relative(Path(chunk.file_path), base_dir=repo_root)
                     if chunk.source_type == "code":
@@ -730,7 +853,6 @@ def main() -> None:
                     print(chunk.content)
                     print("-" * 64 + "\n")
             continue
-        # 2. 拦截 /review-diff 与 /review 命令（先匹配更长前缀防止误拦截）
         if input_question == "/review-diff" or input_question.startswith("/review-diff "):
             handle_review_diff(
                 input_question[len("/review-diff"):].strip(),
@@ -763,11 +885,10 @@ def main() -> None:
                 repo_root=repo_root,
                 symbol_index=symbol_index,
                 retriever=retriever,
-                retriever_type=args.retriever,
+                retriever_type=retriever_type,
             )
             continue
 
-        # 3. 普通提问：直接交由统一业务内核 execute_query 处理
         print("Agent 正在分析并检索代码 ...\n")
         res = execute_query(
             project_root=repo_root,
@@ -778,7 +899,6 @@ def main() -> None:
         print("🤖 【回答内容】:")
         print(res.answer)
         print("-" * 64)
-        # 终端呈现三维度健康体检卡
         status_icon = "✅" if res.system_status == SystemStatus.SUCCESS else "🛑"
         coverage_tag = "完整覆盖" if res.evidence_validity.context_covered else "⚠️ 部分未覆盖"
         if res.evidence_validity.context_covered is None:
@@ -795,7 +915,134 @@ def main() -> None:
             display_trace = to_repo_relative(res.trace_path, base_dir=repo_root)
             print(f"   📝 Trace 审计已记录: {display_trace}")
         print("=" * 64 + "\n")
+    return EXIT_OK
 
+
+def run_cli(
+    argv: Sequence[str] | None = None,
+    *,
+    explore_model: Any = None,
+    parse_model: Any = None,
+    audit_model: Any = None,
+    input_fn: Callable[[str], str] = input,
+    print_fn: Callable[[str], None] = print,
+) -> int:
+    """统一 CLI 执行入口，返回标准进程退出码（0=正常，1=参数/运行异常，2=触发门禁发现）。"""
+    parser = _build_cli_parser()
+    args = parser.parse_args(list(argv) if argv is not None else None)
+
+    log_level = args.log_level or "WARNING"
+    _configure_logging(log_level)
+
+    repo_root = Path(args.repo or ".").resolve()
+    if not repo_root.is_dir():
+        print_fn(f"❌ 指定的工程根目录不存在或不是目录: {repo_root}")
+        return EXIT_ERROR
+
+    if args.command is None:
+        return _run_interactive_repl(repo_root, retriever_type=args.retriever)
+
+    if args.command == "explore":
+        try:
+            budget = InvestigationBudget(
+                max_turns=args.max_turns,
+                max_tool_calls=args.max_tools,
+                max_total_tokens=args.max_tokens,
+            )
+            symbol_index = build_symbol_index(repo_root)
+            result = investigate(
+                project_root=repo_root,
+                question=args.question,
+                model=explore_model,
+                symbol_index=symbol_index,
+                budget=budget,
+            )
+        except Exception as exc:
+            print_fn(f"❌ 调查执行失败: {exc}")
+            return EXIT_ERROR
+
+        rendered = format_investigation_report(result)
+        print_fn(rendered)
+        if args.out:
+            out_file = Path(args.out)
+            if not out_file.is_absolute():
+                out_file = (Path.cwd() / out_file).resolve()
+            out_file.parent.mkdir(parents=True, exist_ok=True)
+            out_file.write_text(rendered, encoding="utf-8")
+            print_fn(f"💾 调查报告已写入: {out_file.as_posix()}")
+
+        return EXIT_ERROR if result.status == InvestigationStatus.MODEL_ERROR else EXIT_OK
+
+    if args.command == "verify-spec":
+        raw_parts = [f'"{args.spec_file}"', "--repo", f'"{repo_root.as_posix()}"']
+        if args.out:
+            raw_parts.extend(["--out", f'"{args.out}"'])
+        if args.yes:
+            raw_parts.append("--yes")
+        report = handle_verify_spec(
+            " ".join(raw_parts),
+            repo_root=repo_root,
+            retriever_type=args.retriever,
+            parse_model=parse_model,
+            audit_model=audit_model,
+            input_fn=input_fn,
+            print_fn=print_fn,
+        )
+        if report is None:
+            return EXIT_ERROR
+        has_violation = any(item.verdict == AuditVerdict.VIOLATED for item in report.results)
+        if args.fail_on_violation and has_violation:
+            return EXIT_FINDINGS
+        return EXIT_OK
+
+    if args.command == "review-diff":
+        scope: DiffScope | None = None
+        if args.staged:
+            scope = DiffScope.STAGED
+        elif args.worktree:
+            scope = DiffScope.WORKTREE
+        elif args.head:
+            scope = DiffScope.HEAD_TO_WORKTREE
+        elif args.revision_range is None:
+            scope = DiffScope.HEAD_TO_WORKTREE
+
+        if args.revision_range is not None and scope in (DiffScope.STAGED, DiffScope.WORKTREE):
+            print_fn("⚠️ 指定 revision_range 时不能同时使用 --staged 或 --worktree。")
+            return EXIT_ERROR
+
+        try:
+            diff_report = analyze_git_diff_impact(
+                repo_root,
+                scope=scope,
+                revision_range=args.revision_range,
+                include_attribute_access=not args.no_attr,
+                run_tests=args.run_tests,
+                authorize_tests=args.run_tests,
+                test_timeout_seconds=args.test_timeout,
+            )
+        except GitDiffError as exc:
+            print_fn(f"⚠️ Git Diff 审查失败: {exc}")
+            return EXIT_ERROR
+
+        markdown = format_diff_impact_report(diff_report)
+        print_fn(markdown)
+        if args.out:
+            out_file = Path(args.out)
+            if not out_file.is_absolute():
+                out_file = (Path.cwd() / out_file).resolve()
+            out_file.parent.mkdir(parents=True, exist_ok=True)
+            out_file.write_text(markdown, encoding="utf-8")
+            print_fn(f"💾 Diff 审查报告已写入: {out_file.as_posix()}")
+
+        if args.fail_on_breaking and diff_report.has_confirmed_breakings:
+            return EXIT_FINDINGS
+        return EXIT_OK
+
+    return EXIT_ERROR
+
+
+def main() -> None:
+    raise SystemExit(run_cli())
 
 
 if __name__ == "__main__":

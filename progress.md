@@ -2,6 +2,20 @@
 
 > 记录每日实际完成的模块与代码，沉淀对话中提出的有价值技术问题。
 
+## 2026-12-02 (W16 S1~W · 统一 CLI 套件、三阶段冒烟聚合、类型清零、端到端 Demo 与 v1.0 封版)
+
+### 一、今日实际做了啥
+1. **整合统一顶层 CLI 命令行套件与打包入口（W16 S1 · `src/code_agent/cli.py` + `pyproject.toml` + `tests/test_unified_cli.py`）**：
+   - 在 `cli.py` 落地统一 `run_cli` 与子命令套件：`code-agent explore`、`code-agent verify-spec`、`code-agent review-diff`（无子命令时无缝兼容原有交互 REPL）；统一 `--repo`、`--log-level` 与退出码规范（`0` 正常 / `1` 参数或运行异常 / `2` 命中 `--fail-on-violation` 或 `--fail-on-breaking` 门禁）。
+   - 在 `pyproject.toml` 升级版本至 `1.0.0` 并注册 `[project.scripts]` 入口 `code-agent = "code_agent.cli:main"`，完成可编辑安装与 `code-agent --help` 实测；补齐 3 项统一 CLI 单测。
+2. **全链路冒烟套件验收与核心类型清零（W16 S2~S3）**：
+   - 直接运行 `pytest tests/smoke -v` 一键通过 W10（`v0.1`）、W12（`v0.2`）、W14（`v0.3`）全部 8 项端到端冒烟测试（0 warnings）；`mypy src/code_agent`（43 核心模块 0 issues）与 `mypy src eval`（45 文件 0 issues）全部清零。
+3. **固化 3 组可复现端到端 Demo、升级主文档与 16 周技术复盘（W16 W · `docs/demos/` + `README.md` + `docs/16周实战复盘报告.md`）**：
+   - 真实调用 `code-agent explore`、`code-agent verify-spec`、`code-agent review-diff` 产出 3 组可复现 Demo 报告落盘至 `docs/demos/`；全面升级 `README.md` 至 `v1.0` 并沉淀 `docs/16周实战复盘报告.md`。
+   - 最终门禁全绿并通过，提交 W16 并打上 `v1.0` 正式发布标签。
+
+---
+
 ## 2026-12-02 (W15 S1~W · 陌生开源工程盲测、通用结构修复与能力边界支持矩阵)
 
 ### 一、今日实际做了啥
