@@ -243,33 +243,21 @@ def _extract_static_all_names(
             return None
     return names
 
-def _extract_file_symbols(
-        project_root: Path,
-        file_path: Path,
-        module_name: str,
+def extract_symbols_from_source(
+    source_text: str,
+    file_path: Path | str,
+    module_name: str,
 ) -> tuple[list[SymbolInfo], list[UnresolvedItem]]:
-    """从单个 Python 源码文件中提取确定性符号及 unresolved 记录。"""
+    """从内存中的 Python 源码文本提取确定性符号及 unresolved 记录（供磁盘与 Git 历史版本共用）。"""
+    rel_path = Path(file_path)
     symbols: list[SymbolInfo] = []
     unresolved: list[UnresolvedItem] = []
-    full_path = project_root / file_path
     try:
-        source_text = full_path.read_text(encoding="utf-8")
-    except OSError as exc:
-        unresolved.append(
-            UnresolvedItem(
-                file_path=file_path,
-                module_name=module_name,
-                reason_code="read_error",
-                detail=f"读取源码文件失败: {exc}",
-            )
-        )
-        return symbols, unresolved
-    try:
-        tree = ast.parse(source_text, filename=file_path.as_posix())
+        tree = ast.parse(source_text, filename=rel_path.as_posix())
     except SyntaxError as exc:
         unresolved.append(
             UnresolvedItem(
-                file_path=file_path,
+                file_path=rel_path,
                 module_name=module_name,
                 reason_code="syntax_error",
                 detail=f"AST 语法解析失败: {exc.msg}",
@@ -278,15 +266,16 @@ def _extract_file_symbols(
             )
         )
         return symbols, unresolved
+
     total_lines = max(1, len(source_text.splitlines()))
-    module_short_name = module_name.rsplit(".", 1)[-1] if module_name else file_path.stem
+    module_short_name = module_name.rsplit(".", 1)[-1] if module_name else rel_path.stem
     symbols.append(
         SymbolInfo(
             fqn=module_name,
             name=module_short_name,
             kind="module",
             module_name=module_name,
-            file_path=file_path,
+            file_path=rel_path,
             start_line=1,
             end_line=total_lines,
         )
@@ -303,7 +292,7 @@ def _extract_file_symbols(
                     name=node.name,
                     kind="class",
                     module_name=module_name,
-                    file_path=file_path,
+                    file_path=rel_path,
                     start_line=node.lineno,
                     end_line=node.end_lineno or node.lineno,
                     bases=bases,
@@ -311,14 +300,13 @@ def _extract_file_symbols(
                 )
             )
             local_defined_names.add(node.name)
-            # 边界检测：多重继承或非简单 Name/Attribute 的动态基类
             has_complex_base = len(node.bases) > 1 or any(
                 not isinstance(base, (ast.Name, ast.Attribute)) for base in node.bases
             )
             if has_complex_base:
                 unresolved.append(
                     UnresolvedItem(
-                        file_path=file_path,
+                        file_path=rel_path,
                         module_name=module_name,
                         reason_code="complex_inheritance",
                         detail=f"类 {node.name} 存在多重继承或动态基类表达式 ({', '.join(bases)})，未做完整 MRO 展开。",
@@ -336,7 +324,7 @@ def _extract_file_symbols(
                             name=item.name,
                             kind="method",
                             module_name=module_name,
-                            file_path=file_path,
+                            file_path=rel_path,
                             start_line=item.lineno,
                             end_line=item.end_lineno or item.lineno,
                             signature=_format_signature(item),
@@ -346,7 +334,7 @@ def _extract_file_symbols(
                 elif isinstance(item, ast.ClassDef):
                     unresolved.append(
                         UnresolvedItem(
-                            file_path=file_path,
+                            file_path=rel_path,
                             module_name=module_name,
                             reason_code="nested_class",
                             detail=f"类 {node.name} 内部存在嵌套类 {item.name}，当前版本未展开嵌套类符号。",
@@ -363,7 +351,7 @@ def _extract_file_symbols(
                     name=node.name,
                     kind="function",
                     module_name=module_name,
-                    file_path=file_path,
+                    file_path=rel_path,
                     start_line=node.lineno,
                     end_line=node.end_lineno or node.lineno,
                     signature=_format_signature(node),
@@ -379,7 +367,7 @@ def _extract_file_symbols(
                         if static_all is None:
                             unresolved.append(
                                 UnresolvedItem(
-                                    file_path=file_path,
+                                    file_path=rel_path,
                                     module_name=module_name,
                                     reason_code="dynamic_all_export",
                                     detail="__all__ 不是静态字符串序列，无法静态确定模块导出清单。",
@@ -401,7 +389,7 @@ def _extract_file_symbols(
                             name=target.id,
                             kind="constant",
                             module_name=module_name,
-                            file_path=file_path,
+                            file_path=rel_path,
                             start_line=node.lineno,
                             end_line=node.end_lineno or node.lineno,
                             parent_fqn=module_name,
@@ -419,7 +407,7 @@ def _extract_file_symbols(
                 if static_all is None:
                     unresolved.append(
                         UnresolvedItem(
-                            file_path=file_path,
+                            file_path=rel_path,
                             module_name=module_name,
                             reason_code="dynamic_all_export",
                             detail="带类型注解的 __all__ 不是静态字符串序列，无法静态确定导出清单。",
@@ -441,7 +429,7 @@ def _extract_file_symbols(
                         name=target_name,
                         kind="constant",
                         module_name=module_name,
-                        file_path=file_path,
+                        file_path=rel_path,
                         start_line=node.lineno,
                         end_line=node.end_lineno or node.lineno,
                         parent_fqn=module_name,
@@ -452,7 +440,7 @@ def _extract_file_symbols(
             if node.target.id == "__all__":
                 unresolved.append(
                     UnresolvedItem(
-                        file_path=file_path,
+                        file_path=rel_path,
                         module_name=module_name,
                         reason_code="dynamic_all_export",
                         detail="检测到对 __all__ 的增量修改，无法静态确定完整导出符号。",
@@ -464,13 +452,13 @@ def _extract_file_symbols(
         elif isinstance(node, ast.Expr) and isinstance(node.value, ast.Call):
             func = node.value.func
             if (
-                    isinstance(func, ast.Attribute)
-                    and isinstance(func.value, ast.Name)
-                    and func.value.id == "__all__"
+                isinstance(func, ast.Attribute)
+                and isinstance(func.value, ast.Name)
+                and func.value.id == "__all__"
             ):
                 unresolved.append(
                     UnresolvedItem(
-                        file_path=file_path,
+                        file_path=rel_path,
                         module_name=module_name,
                         reason_code="dynamic_all_export",
                         detail=f"检测到动态修改 __all__ ({ast.unparse(node.value)})。",
@@ -489,7 +477,7 @@ def _extract_file_symbols(
             if has_nested_defs:
                 unresolved.append(
                     UnresolvedItem(
-                        file_path=file_path,
+                        file_path=rel_path,
                         module_name=module_name,
                         reason_code="conditional_definition",
                         detail="顶层控制流（if/try 等）内部包含类或函数定义，静态分析无法确定运行时生效版本。",
@@ -497,12 +485,12 @@ def _extract_file_symbols(
                         end_line=node.end_lineno or node.lineno,
                     )
                 )
-    # 核对 __all__ 中是否包含非本模块直接定义的符号（即跨模块重导出）
+
     for export_name, start_line, end_line in declared_all_exports:
         if export_name not in local_defined_names:
             unresolved.append(
                 UnresolvedItem(
-                    file_path=file_path,
+                    file_path=rel_path,
                     module_name=module_name,
                     reason_code="all_reexport",
                     detail=f"__all__ 导出符号 '{export_name}' 非本模块直接定义，可能为跨模块重导出。",
@@ -511,8 +499,29 @@ def _extract_file_symbols(
                     symbol_name=export_name,
                 )
             )
-    unresolved.extend(_find_dynamic_setattr(tree, file_path, module_name))
+    unresolved.extend(_find_dynamic_setattr(tree, rel_path, module_name))
     return symbols, unresolved
+
+
+def _extract_file_symbols(
+    project_root: Path,
+    file_path: Path,
+    module_name: str,
+) -> tuple[list[SymbolInfo], list[UnresolvedItem]]:
+    """从单个磁盘 Python 源码文件中提取确定性符号及 unresolved 记录。"""
+    full_path = project_root / file_path
+    try:
+        source_text = full_path.read_text(encoding="utf-8")
+    except OSError as exc:
+        return [], [
+            UnresolvedItem(
+                file_path=file_path,
+                module_name=module_name,
+                reason_code="read_error",
+                detail=f"读取源码文件失败: {exc}",
+            )
+        ]
+    return extract_symbols_from_source(source_text, file_path, module_name)
 
 
 def extract_symbols(project_or_root: ProjectStructure | str | Path) -> SymbolTable:

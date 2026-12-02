@@ -2,6 +2,23 @@
 
 > 记录每日实际完成的模块与代码，沉淀对话中提出的有价值技术问题。
 
+## 2026-12-02 (W13 S1~W · Git Diff 接入、双侧符号映射、业务/测试分离扇出与 CLI /review-diff)
+
+### 一、今日实际做了啥
+1. **实现 Git Diff 结构化解析与多模式版本范围界定（W13 S1 · `src/code_agent/vcs/diff_parser.py` + `tests/test_diff_parser.py`）**：
+   - 定义不可变契约 `DiffScope`（`WORKTREE`/`STAGED`/`HEAD_TO_WORKTREE`/`COMMIT`/`RANGE`）、`ChangeType`、`DiffHunk`、`FileDiff`、`DiffSnapshot` 与 `GitDiffError`，显式区分 `old_ref`/`new_ref` 与解析后版本标签 `old_revision`/`new_revision`（含 `WORKTREE`/`INDEX`/`REF_EMPTY_TREE` 哨兵）。
+   - 采用标准库 `subprocess` 执行 `git diff --unified=0 -M --no-color --no-ext-diff --src-prefix=a/ --dst-prefix=b/` 与 `-c core.quotepath=false` + UTF-8 解码，手写状态机严格隔离文件头与 Hunk 正文，通过 `count==0 -> None` 避免纯增/纯删倒置行号，并用 `git ls-files --others --exclude-standard` 独立采集未跟踪文件；补齐 6 项临时仓库离线单测。
+2. **实现修改前/后双侧符号映射与行号版本对齐（W13 S2 · `src/code_agent/analyzer/symbol_extractor.py` + `src/code_agent/vcs/symbol_mapper.py` + `tests/test_symbol_mapper.py`）**：
+   - 在 `symbol_extractor.py` 提炼纯内存 `extract_symbols_from_source`，让磁盘与 Git 历史快照复用同一套 W8 AST 抽取器；实现 `load_file_at_revision` 严格隔离读取工作区/暂存区(`git show :path`)/历史提交(`git show <sha>:<path>`)。
+   - 定义带版本侧标签的 `VersionedSymbolLocation`（`[old@rev:path:start-end]` / `[new@rev:path:start-end]`），实现方法细粒度归属、装饰器行感知与重命名跨路径符号对齐；补齐 6 项隔离单测。
+3. **实现业务引用与测试引用分离扇出（W13 S3 · `src/code_agent/vcs/impact_fanout.py` + `tests/test_impact_fanout.py`）**：
+   - 复用 W9 AST 引用扫描器按 `new_revision` 快照扫描，并对已删/重命名符号追加 Old 侧定义查询与显式 `import`/`from-import` 悬空导入扫描；严格分离业务/测试引用及直接/同名属性存疑/未解析线索，汇总 `candidate_test_files`；补齐 5 项单测。
+4. **实现三阶段变更影响分层输出与 CLI `/review-diff`（W13 W · `src/code_agent/vcs/impact_investigator.py` + `src/code_agent/cli.py` + `tests/test_impact_investigator.py`）**：
+   - 严格区分三阶段输出：① 引用事实清单（业务/测试分离）→ ② 候选受影响位置（未定性破坏）→ ③ 经核实确凿破坏（仅收录删除符号残留直接引用、重命名旧路径残留直接引用）；在 `cli.py` 接入 `/review-diff [revision_range]` 并修复 `/review` 前缀拦截顺序；补齐 4 项单测。
+   - 门禁验收：`pytest` 全仓 **212 passed in 39.95s**，`mypy src eval` **43 files 0 issues**，4 个新增测试文件 `mypy` 均 0 issues。
+
+---
+
 ## 2026-12-01 (W12 S1~W · 独立变异工程、AST 预检边界、上游分支追查与 v0.2 固化)
 
 ### 一、今日实际做了啥

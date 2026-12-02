@@ -33,6 +33,13 @@ from code_agent.spec import (
     parse_spec_rules,
 )
 from code_agent.orchestration import format_investigation_report, investigate
+from code_agent.vcs import (
+    DiffImpactReport,
+    DiffScope,
+    GitDiffError,
+    analyze_git_diff_impact,
+    format_diff_impact_report,
+)
 from typing import Any
 from code_agent.index.hybrid_retriever import HybridSearchResult
 MAX_REVIEW_LINES = 800
@@ -484,6 +491,137 @@ def handle_verify_spec(
     return report
 
 
+@dataclass(frozen=True)
+class _ReviewDiffArgs:
+    """/review-diff 命令解析后的结构化参数。"""
+
+    revision_range: str | None = None
+    scope: DiffScope | None = None
+    repo_override: str | None = None
+    out_path: str | None = None
+    include_attribute_access: bool = True
+
+
+def _parse_review_diff_args(raw_arg: str) -> _ReviewDiffArgs:
+    """安全解析 /review-diff 参数，兼容 Windows 路径且不抛出 SystemExit。"""
+    tokens = [_strip_wrapping_quotes(t) for t in shlex.split(raw_arg, posix=False)]
+    revision_range: str | None = None
+    scope: DiffScope | None = None
+    repo_override: str | None = None
+    out_path: str | None = None
+    include_attribute_access = True
+
+    idx = 0
+    while idx < len(tokens):
+        tok = tokens[idx]
+        if tok in ("--staged", "--cached"):
+            if scope is not None:
+                raise ValueError("不能同时指定多个比对范围选项（--staged / --worktree / --head）。")
+            scope = DiffScope.STAGED
+            idx += 1
+        elif tok == "--worktree":
+            if scope is not None:
+                raise ValueError("不能同时指定多个比对范围选项（--staged / --worktree / --head）。")
+            scope = DiffScope.WORKTREE
+            idx += 1
+        elif tok == "--head":
+            if scope is not None:
+                raise ValueError("不能同时指定多个比对范围选项（--staged / --worktree / --head）。")
+            scope = DiffScope.HEAD_TO_WORKTREE
+            idx += 1
+        elif tok == "--no-attr":
+            include_attribute_access = False
+            idx += 1
+        elif tok in ("--repo", "-r"):
+            if idx + 1 >= len(tokens):
+                raise ValueError("参数 --repo 缺少工程目录路径")
+            repo_override = tokens[idx + 1]
+            idx += 2
+        elif tok in ("--out", "-o"):
+            if idx + 1 >= len(tokens):
+                raise ValueError("参数 --out 缺少报告输出文件路径")
+            out_path = tokens[idx + 1]
+            idx += 2
+        elif tok.startswith("-"):
+            raise ValueError(f"不支持的参数选项: {tok}")
+        else:
+            if revision_range is not None:
+                raise ValueError(f"检测到多余的位置参数: {tok}")
+            revision_range = tok
+            idx += 1
+
+    if revision_range is not None and scope in (DiffScope.STAGED, DiffScope.WORKTREE):
+        raise ValueError("指定 revision_range 时不能同时使用 --staged 或 --worktree。")
+
+    if revision_range is None and scope is None:
+        scope = DiffScope.HEAD_TO_WORKTREE
+
+    return _ReviewDiffArgs(
+        revision_range=revision_range,
+        scope=scope,
+        repo_override=repo_override,
+        out_path=out_path,
+        include_attribute_access=include_attribute_access,
+    )
+
+
+def handle_review_diff(
+    raw_arg: str,
+    repo_root: Path,
+    symbol_index: SymbolIndex | None = None,
+    *,
+    print_fn: Callable[[str], None] = print,
+) -> DiffImpactReport | None:
+    """执行 /review-diff [revision_range]：Git Diff 解析 -> 双侧符号映射 -> 分离扇出 -> 三阶段分层报告。"""
+    try:
+        parsed_args = _parse_review_diff_args(raw_arg)
+    except ValueError as exc:
+        print_fn(
+            f"⚠️ {exc}\n"
+            "用法: /review-diff [revision_range] [--staged|--worktree|--head] "
+            "[--repo <path>] [--out <report.md>] [--no-attr]\n"
+        )
+        return None
+
+    default_root = repo_root.resolve()
+    target_root = (
+        Path(parsed_args.repo_override).resolve()
+        if parsed_args.repo_override
+        else default_root
+    )
+    if not target_root.is_dir():
+        print_fn(f"❌ 指定的目标工程目录不存在: {target_root}\n")
+        return None
+
+    same_repo = target_root == default_root
+    active_index = symbol_index if same_repo else None
+
+    try:
+        report = analyze_git_diff_impact(
+            target_root,
+            scope=parsed_args.scope,
+            revision_range=parsed_args.revision_range,
+            symbol_index=active_index,
+            include_attribute_access=parsed_args.include_attribute_access,
+        )
+    except GitDiffError as exc:
+        print_fn(f"⚠️ Git Diff 审查失败: {exc}\n")
+        return None
+
+    markdown_report = format_diff_impact_report(report)
+    print_fn("\n" + markdown_report + "\n")
+
+    if parsed_args.out_path:
+        out_file = Path(parsed_args.out_path)
+        if not out_file.is_absolute():
+            out_file = (Path.cwd() / out_file).resolve()
+        out_file.parent.mkdir(parents=True, exist_ok=True)
+        out_file.write_text(markdown_report, encoding="utf-8")
+        print_fn(f"💾 Diff 审查报告已写入: {out_file.as_posix()}\n")
+
+    return report
+
+
 
 def main() -> None:
     parser = argparse.ArgumentParser(description="Code-Agent 智能代码与规范交互终端")
@@ -515,6 +653,7 @@ def main() -> None:
     print("  - 模块依赖：输入 /deps <模块全名> (例如: /deps minisite.cli)")
     print("  - 多步调查：输入 /investigate <问题> (例如: /investigate execute_query 是如何调用模型与判卷的)")
     print("  - 规范核查：输入 /verify-spec <规约文件> [--repo <路径>] [--out <报告.md>] [--yes]")
+    print("  - 变更审查：输入 /review-diff [revision_range] [--staged|--worktree|--head] [--repo <路径>] [--out <报告.md>]")
     print("  - 退出程序：输入 exit")
     print("=" * 64 + "\n")
 
@@ -569,8 +708,15 @@ def main() -> None:
                     print(chunk.content)
                     print("-" * 64 + "\n")
             continue
-        # 2. 拦截 /review 命令
-        if input_question.startswith("/review"):
+        # 2. 拦截 /review-diff 与 /review 命令（先匹配更长前缀防止误拦截）
+        if input_question == "/review-diff" or input_question.startswith("/review-diff "):
+            handle_review_diff(
+                input_question[len("/review-diff"):].strip(),
+                repo_root=repo_root,
+                symbol_index=symbol_index,
+            )
+            continue
+        if input_question == "/review" or input_question.startswith("/review "):
             handle_review(input_question[len("/review"):].strip(), repo_root=repo_root)
             continue
         if input_question == "/structure":
