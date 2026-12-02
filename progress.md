@@ -2,6 +2,21 @@
 
 > 记录每日实际完成的模块与代码，沉淀对话中提出的有价值技术问题。
 
+## 2026-12-02 (W14 S1~W · 契约破坏比对、受控测试前后对比、严谨免责报告与 v0.3 固化)
+
+### 一、今日实际做了啥
+1. **实现确定性接口契约破坏比对器与调用点核实（W14 S1 · `src/code_agent/vcs/contract_checker.py` + `tests/test_contract_checker.py`）**：
+   - 覆盖位置参数减少、新增无默认值必填参数、位置参数改为仅限关键字（`*` 后）与仅限位置（`/` 前）迁移、静态字面量返回字典 key 删除；动态解包与非字面量返回值诚实记入 `unconfirmed_notes`。
+   - 实现 `verify_call_site_against_contract`，结合外部直接调用点 AST 实参与返回字典下标访问（`res["removed_key"]`）核实确凿破坏，遇到 `*args`/`**kwargs` 展开时保守不误报；补齐 3 项单测。
+2. **实现候选相关测试定位与同环境前后对比探针（W14 S2 · `src/code_agent/vcs/test_locator.py` + `tests/test_test_locator.py`）**：
+   - `locate_candidate_tests` 严格标注为“候选相关测试”并识别测试文件自身变更；`run_before_after_test_probe` 强制要求显式授权（`authorized=True`），仅在独立临时副本导出 Old/New 快照执行（零工作区切换/清理），区分 `NEW_FAILURE_EVIDENCE`（含重复验证防偶发）、`PREEXISTING_FAILURE`、`NO_REGRESSION_IN_EXECUTED_TESTS`、`TEST_FILE_MODIFIED_SEPARATE_REPORT` 与 `UNCONFIRMED`；补齐 3 项单测。
+3. **升级四板块严谨审查报告、CLI `--run-tests` 与 v0.3 冒烟固化（W14 S3 & W · `impact_investigator.py` + `cli.py` + `tests/smoke/test_v03_diff_review.py` + `eval/runs/diff_review_v03_report.md`）**：
+   - 审查报告规范输出【破坏性变更风险】、【潜在隐患】、【建议补充验证】、【未确认部分】及三阶段证据底表；未报破坏时强制输出有限免责结论“在已检查调用位置与已执行测试范围内，未发现破坏；其他运行时行为尚未确认”，彻底删除“向后兼容无破坏”绝对承诺。
+   - 完成 3 组真实改动场景（参数契约破坏、返回字段破坏、兼容重构）实跑对比沉淀 `eval/runs/diff_review_v03_report.md` 与第三个冒烟单测 `tests/smoke/test_v03_diff_review.py`。
+   - 门禁验收：`pytest tests/smoke -v`（8 passed in 7.19s，0 warnings）、全仓 `pytest`（221 passed in 51.07s）、`mypy src eval`（45 files 0 issues），固化打上 `v0.3` 标签。
+
+---
+
 ## 2026-12-02 (W13 S1~W · Git Diff 接入、双侧符号映射、业务/测试分离扇出与 CLI /review-diff)
 
 ### 一、今日实际做了啥

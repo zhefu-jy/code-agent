@@ -500,6 +500,8 @@ class _ReviewDiffArgs:
     repo_override: str | None = None
     out_path: str | None = None
     include_attribute_access: bool = True
+    run_tests: bool = False
+    test_timeout_seconds: int = 30
 
 
 def _parse_review_diff_args(raw_arg: str) -> _ReviewDiffArgs:
@@ -510,6 +512,8 @@ def _parse_review_diff_args(raw_arg: str) -> _ReviewDiffArgs:
     repo_override: str | None = None
     out_path: str | None = None
     include_attribute_access = True
+    run_tests = False
+    test_timeout_seconds = 30
 
     idx = 0
     while idx < len(tokens):
@@ -532,6 +536,19 @@ def _parse_review_diff_args(raw_arg: str) -> _ReviewDiffArgs:
         elif tok == "--no-attr":
             include_attribute_access = False
             idx += 1
+        elif tok == "--run-tests":
+            run_tests = True
+            idx += 1
+        elif tok == "--test-timeout":
+            if idx + 1 >= len(tokens):
+                raise ValueError("参数 --test-timeout 缺少秒数")
+            try:
+                test_timeout_seconds = int(tokens[idx + 1])
+            except ValueError as exc:
+                raise ValueError(f"--test-timeout 必须为正整数: {tokens[idx + 1]}") from exc
+            if test_timeout_seconds <= 0:
+                raise ValueError("--test-timeout 必须大于 0")
+            idx += 2
         elif tok in ("--repo", "-r"):
             if idx + 1 >= len(tokens):
                 raise ValueError("参数 --repo 缺少工程目录路径")
@@ -562,6 +579,8 @@ def _parse_review_diff_args(raw_arg: str) -> _ReviewDiffArgs:
         repo_override=repo_override,
         out_path=out_path,
         include_attribute_access=include_attribute_access,
+        run_tests=run_tests,
+        test_timeout_seconds=test_timeout_seconds,
     )
 
 
@@ -572,14 +591,14 @@ def handle_review_diff(
     *,
     print_fn: Callable[[str], None] = print,
 ) -> DiffImpactReport | None:
-    """执行 /review-diff [revision_range]：Git Diff 解析 -> 双侧符号映射 -> 分离扇出 -> 三阶段分层报告。"""
+    """执行 /review-diff [revision_range]：Git Diff 解析 -> 双侧符号映射 -> 分离扇出 -> 契约比对 -> 可选受控测试 -> 严谨报告。"""
     try:
         parsed_args = _parse_review_diff_args(raw_arg)
     except ValueError as exc:
         print_fn(
             f"⚠️ {exc}\n"
             "用法: /review-diff [revision_range] [--staged|--worktree|--head] "
-            "[--repo <path>] [--out <report.md>] [--no-attr]\n"
+            "[--repo <path>] [--out <report.md>] [--no-attr] [--run-tests] [--test-timeout <sec>]\n"
         )
         return None
 
@@ -603,6 +622,9 @@ def handle_review_diff(
             revision_range=parsed_args.revision_range,
             symbol_index=active_index,
             include_attribute_access=parsed_args.include_attribute_access,
+            run_tests=parsed_args.run_tests,
+            authorize_tests=parsed_args.run_tests,
+            test_timeout_seconds=parsed_args.test_timeout_seconds,
         )
     except GitDiffError as exc:
         print_fn(f"⚠️ Git Diff 审查失败: {exc}\n")
